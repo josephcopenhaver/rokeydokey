@@ -8,7 +8,7 @@ program exits, unless `-restart` tells it to wait for the next client and
 start the program again.
 
 Think of it as the pty channel of SSH on its own, with [dtach][dtach]-style
-detach and reconnect, carried over QUIC with mutual TLS 1.3 and ECDSA P-384
+detach and reconnect, carried over QUIC with mutual TLS 1.3 and ML-DSA-87
 identity pinning borrowed from [bareshare][bareshare]. No user accounts, no
 shell integration, no port forwarding, no multiplexing yet. Point it at a
 shell, tmux, an editor, or anything else that runs in a terminal.
@@ -49,10 +49,10 @@ make e2e          # end-to-end tests: tcp (python) and quic (go test -tags e2e)
 
 ## Quick start (QUIC, the default)
 
-Both sides identify themselves with a P-384 key pair. Before connecting, each
-side needs the other's fingerprint (SHA-256 of the SPKI public key,
-base64url). Exchange them out of band. A mismatch on either side aborts the
-handshake.
+Both sides identify themselves with an ML-DSA-87 key pair. Before connecting,
+each side needs the other's fingerprint (SHA-384 of the SPKI public key,
+base64url, 64 characters). Exchange them out of band. A mismatch on either
+side aborts the handshake.
 
 **On the viewer's machine**, print the client's persistent fingerprint:
 
@@ -82,6 +82,13 @@ disable it with `-detach-key none`.
 
 Ctrl-C on the server sends the program SIGTERM and exits the server once the
 program is gone, `-restart` or not; a second Ctrl-C kills the program.
+
+`kill -USR1 <server-pid>` asks for the same shutdown only if no client is
+connected. With a client connected the signal is logged and ignored: the
+server stays up and the client stays connected. It suits scripted or
+scheduled cleanup that must never cut off a live session. With no program
+running the server exits with status 0. A repeated SIGUSR1 never kills a
+program that is slow to exit; SIGINT or SIGTERM still does.
 
 ## Hosting a program
 
@@ -169,10 +176,12 @@ rokey connect -port 7001 -peer-addr <server-public-ip:7000> -peer-key <fp>
 ```
 
 The server punches toward the client from the same UDP socket QUIC uses, so
-the NAT mapping it opens is the one the session flows through. Punching
-pauses while a client is connected, since the session's own keepalives hold
-the mapping open, and resumes as soon as the connection ends so the client
-can come back after its NAT has forgotten the previous session.
+the NAT mapping it opens is the one the session flows through. It punches
+every 200ms for the first 5 seconds, then every 15 seconds until a client
+connects. Punching pauses while a client is connected, since the session's
+own keepalives hold the mapping open, and resumes at the fast rate as soon as
+the connection ends so the client can come back after its NAT has forgotten
+the previous session.
 
 ## Network selection
 
@@ -273,13 +282,24 @@ can never smuggle text into the eval.
 
 ## Security model
 
-- **Identity:** ECDSA P-384 key pair. Fingerprint is SHA-256 of the SPKI
-  encoding, base64url without padding.
+- **Identity:** ML-DSA-87 key pair (NIST FIPS 204), stored as PKCS #8 PEM.
+  Fingerprint is SHA-384 of the SPKI encoding, base64url without padding
+  (64 characters).
 - **Authentication:** mutual TLS certificate pinning. Each side verifies the
-  other's fingerprint during the handshake. No CA, no trust-on-first-use.
-- **Encryption:** TLS 1.3 over QUIC, key agreement pinned to X25519MLKEM768.
-  Session keys are ephemeral, so recorded traffic stays unreadable even if a
-  long-term key leaks later.
+  other's fingerprint during the handshake, and that the peer's certificate
+  is signed with ML-DSA-87 by that same key. No CA, no trust-on-first-use.
+- **Encryption:** TLS 1.3 over QUIC, key agreement pinned to ML-KEM-1024
+  (NIST FIPS 203) and the cipher suite to `TLS_AES_256_GCM_SHA384`. Session
+  keys are ephemeral, so recorded traffic stays unreadable even if a
+  long-term key leaks later, including to an attacker who records it now to
+  decrypt with a future quantum computer.
+- **Enforcement:** both sides abort the handshake unless the session is
+  TLS 1.3, ML-KEM-1024, `TLS_AES_256_GCM_SHA384` and not resumed. Session
+  tickets are off, so every connection does a full handshake. Both sides
+  print the negotiated parameters once the peer is verified.
+- **Key file:** a key file that exists but cannot be read or parsed is never
+  replaced on its own; only `rokey rotate-key` replaces it. A key that is not
+  ML-DSA-87 is refused.
 - **Trust anchor:** the out-of-band channel you exchange fingerprints over.
 - **What the key grants:** the hosted program, running as the user who
   started the server, with that user's environment. A detached session is a
@@ -290,6 +310,14 @@ can never smuggle text into the eval.
 A client with the wrong key completes its half of the TLS 1.3 handshake
 before the server checks its certificate, so the rejection shows up as the
 connection dying immediately afterwards rather than as a dial error.
+
+Go's `crypto/tls` has no setting for TLS 1.3 cipher suites and prefers
+AES-128-GCM, so `internal/secure/tls13pin.go` restricts its suite list to
+AES-256-GCM with `go:linkname`. That is a workaround, not a supported API:
+if a Go release breaks it, the handshake check above makes connections fail
+instead of falling back to a weaker suite. The QUIC Initial packets that
+carry the start of the handshake are still protected with AES-128-GCM under
+keys derived from public values, as RFC 9001 requires; they hold no secrets.
 
 ## Protocol
 

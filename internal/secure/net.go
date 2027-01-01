@@ -2,7 +2,7 @@ package secure
 
 import (
 	"context"
-	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -18,12 +18,29 @@ import (
 // non-QUIC packet instead of queuing it for processing.
 const punchPayload = "\x07rkpunch"
 
+// Punching starts fast so a client that dials right away gets through
+// quickly, then slows to a rate that only has to keep the NAT mapping from
+// expiring until a client arrives.
+const (
+	punchFastInterval = 200 * time.Millisecond
+	punchFastPeriod   = 5 * time.Second
+	punchSlowInterval = 15 * time.Second
+)
+
 // Interactive sessions notice a dead peer faster than a bulk transfer
 // would want to.
 const (
 	idleTimeout     = 15 * time.Second
 	keepAlivePeriod = 5 * time.Second
 )
+
+// minPacketSize is the smallest UDP payload every QUIC path must carry (RFC
+// 9000 section 14). quic-go otherwise starts at 1280 and drops to 1200 only
+// when the local socket rejects the write, which misses a smaller MTU
+// further along the path: tunnels, VPNs, and IPv6 links at the 1280 minimum
+// drop those packets silently and the handshake times out. Path MTU
+// discovery still grows the size once the connection is up.
+const minPacketSize = 1200
 
 // ValidNetwork verifies a -network flag value before any I/O starts.
 func ValidNetwork(network string) error {
@@ -138,8 +155,9 @@ func (t *Transport) Close() error {
 }
 
 // StartPunch sends a small non-QUIC datagram toward remoteAddr every 200ms
-// until the returned function is called. Both peers must use fixed ports
-// and know each other's public address.
+// for 5 seconds, then every 15 seconds, until the returned function is
+// called. Each call starts the fast phase over. Both peers must use fixed
+// ports and know each other's public address.
 func (t *Transport) StartPunch(ctx context.Context, network, remoteAddr string) (stop func(), err error) {
 	target, err := resolveUDPAddr(ctx, network, remoteAddr)
 	if err != nil {
@@ -149,16 +167,7 @@ func (t *Transport) StartPunch(ctx context.Context, network, remoteAddr string) 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(200 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				_, _ = t.tr.WriteTo([]byte(punchPayload), target)
-			}
-		}
+		punchLoop(ctx, func() { _, _ = t.tr.WriteTo([]byte(punchPayload), target) })
 	}()
 	return func() {
 		cancel()
@@ -166,34 +175,65 @@ func (t *Transport) StartPunch(ctx context.Context, network, remoteAddr string) 
 	}, nil
 }
 
-func quicConfig() *quic.Config {
-	return &quic.Config{
-		MaxIdleTimeout:  idleTimeout,
-		KeepAlivePeriod: keepAlivePeriod,
+// punchLoop calls send on StartPunch's schedule until ctx is done. The
+// switch to the slow rate goes by elapsed time, not a tick count, so ticks a
+// sleeping machine drops do not stretch the fast phase.
+func punchLoop(ctx context.Context, send func()) {
+	start := time.Now()
+	ticker := time.NewTicker(punchFastInterval)
+	defer ticker.Stop()
+	slow := false
+	ctxDone := ctx.Done()
+	for {
+		select {
+		case <-ctxDone:
+			return
+		case <-ticker.C:
+			send()
+			if !slow && time.Since(start) >= punchFastPeriod {
+				slow = true
+				ticker.Reset(punchSlowInterval)
+			}
+		}
 	}
 }
 
-func baseTLSConfig(key *ecdsa.PrivateKey, expectedPeerFP string) (*tls.Config, error) {
+func quicConfig() *quic.Config {
+	return &quic.Config{
+		MaxIdleTimeout:    idleTimeout,
+		KeepAlivePeriod:   keepAlivePeriod,
+		InitialPacketSize: minPacketSize,
+	}
+}
+
+// baseTLSConfig is the TLS 1.3 config both roles share. It presents the
+// identity key, verifies the peer's fingerprint, and accepts only the
+// cryptographic profile in profile.go.
+func baseTLSConfig(key *mldsa.PrivateKey, expectedPeerFP string) (*tls.Config, error) {
+	if errCipherPin != nil {
+		return nil, errCipherPin
+	}
 	cert, err := makeTLSCert(key)
 	if err != nil {
 		return nil, err
 	}
 	return &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		CurvePreferences: []tls.CurveID{
-			tls.X25519MLKEM768, // the only PQ-hybrid Go ships today
-		},
+		Certificates:     []tls.Certificate{cert},
+		CurvePreferences: []tls.CurveID{profileKeyExchange},
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			return verifyPeerFingerprint(rawCerts, expectedPeerFP)
 		},
-		NextProtos: []string{AppName},
-		MinVersion: tls.VersionTLS13,
+		VerifyConnection:       checkProfile,
+		NextProtos:             []string{AppName},
+		MinVersion:             profileTLSVersion,
+		MaxVersion:             profileTLSVersion,
+		SessionTicketsDisabled: true, // no resumption: every session does a full handshake
 	}, nil
 }
 
 // Listen starts a QUIC listener that requires a client certificate and
 // accepts only a client whose fingerprint equals expectedPeerFP.
-func (t *Transport) Listen(key *ecdsa.PrivateKey, expectedPeerFP string) (*quic.Listener, error) {
+func (t *Transport) Listen(key *mldsa.PrivateKey, expectedPeerFP string) (*quic.Listener, error) {
 	tlsConf, err := baseTLSConfig(key, expectedPeerFP)
 	if err != nil {
 		return nil, err
@@ -204,7 +244,7 @@ func (t *Transport) Listen(key *ecdsa.PrivateKey, expectedPeerFP string) (*quic.
 
 // Dial connects to remoteAddr, presenting key as the client identity and
 // accepting only a server whose fingerprint equals expectedPeerFP.
-func (t *Transport) Dial(ctx context.Context, timeout time.Duration, network, remoteAddr string, key *ecdsa.PrivateKey, expectedPeerFP string) (*quic.Conn, error) {
+func (t *Transport) Dial(ctx context.Context, timeout time.Duration, network, remoteAddr string, key *mldsa.PrivateKey, expectedPeerFP string) (*quic.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 

@@ -84,11 +84,14 @@ func cmdConnect(args []string) {
 		if o.peerKey == "" {
 			fatal("-peer-key is required with the quic transport (the server prints its fingerprint at startup)")
 		}
+		if err := secure.CheckPeerKey(o.peerKey); err != nil {
+			fatal("%v", err)
+		}
 		key, err := secure.LoadKey(o.keyFile)
 		if err != nil {
 			fatal("%v", err)
 		}
-		fmt.Fprintf(os.Stderr, "Your fingerprint: %s\n", secure.Fingerprint(&key.PublicKey))
+		fmt.Fprintf(os.Stderr, "Your fingerprint: %s\n", secure.Fingerprint(key.PublicKey()))
 		tr, err := secure.NewTransport(o.network, o.port)
 		if err != nil {
 			fatal("%v", err)
@@ -99,6 +102,7 @@ func cmdConnect(args []string) {
 			tr.Close()
 			fatal("connect: %v", err)
 		}
+		fmt.Fprintf(os.Stderr, "Session: %s\n", secure.DescribeSession(qc.ConnectionState().TLS))
 		stream, err := qc.OpenStreamSync(context.Background())
 		if err != nil {
 			fatal("open stream: %v", err)

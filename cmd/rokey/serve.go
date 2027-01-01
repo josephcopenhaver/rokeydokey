@@ -111,11 +111,14 @@ func cmdServe(args []string) {
 		if o.peerKey == "" {
 			fatal("-peer-key is required with the quic transport (run `rokey show-key` on the client)")
 		}
+		if err := secure.CheckPeerKey(o.peerKey); err != nil {
+			fatal("%v", err)
+		}
 		key, err := secure.LoadKey(o.keyFile)
 		if err != nil {
 			fatal("%v", err)
 		}
-		fmt.Fprintf(os.Stderr, "Your fingerprint: %s\n", secure.Fingerprint(&key.PublicKey))
+		fmt.Fprintf(os.Stderr, "Your fingerprint: %s\n", secure.Fingerprint(key.PublicKey()))
 
 		tr, err := secure.NewTransport(o.network, o.port)
 		if err != nil {
@@ -137,27 +140,9 @@ func cmdServe(args []string) {
 		fatal("invalid -transport %q: must be quic or tcp", o.transport)
 	}
 
-	// Forward termination to the program so it can back up and exit cleanly;
-	// the server then exits via the normal "program exited" path. With
-	// -restart, marking the server as stopping first makes that exit final.
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		sig := <-sigs
-		log.Printf("received %v, stopping program", sig)
-		srv.beginShutdown()
-		if !srv.signalProgram(syscall.SIGTERM) {
-			srv.done <- 130
-			return
-		}
-		select {
-		case <-time.After(5 * time.Second):
-			log.Printf("program did not exit, killing")
-			srv.signalProgram(syscall.SIGKILL)
-		case <-sigs:
-			srv.signalProgram(syscall.SIGKILL)
-		}
-	}()
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGUSR1)
+	go srv.handleSignals(sigs, 5*time.Second)
 
 	var code int
 	for {
@@ -299,6 +284,7 @@ func (s *server) acceptQUIC(ctx context.Context, ln *quic.Listener, punch *punch
 		if punch != nil {
 			punch.track(qc)
 		}
+		log.Printf("%s: peer verified, session: %s", qc.RemoteAddr(), secure.DescribeSession(qc.ConnectionState().TLS))
 		go func() {
 			remote := qc.RemoteAddr().String()
 			sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -404,6 +390,71 @@ func (s *server) beginShutdown() {
 	s.mu.Lock()
 	s.stopping = true
 	s.mu.Unlock()
+}
+
+// beginShutdownIfIdle does what beginShutdown does, but only if no client is
+// connected, and reports whether it did. Checking and marking under one lock
+// means a client either arrives first and keeps the server up, or arrives
+// after and is turned away.
+func (s *server) beginShutdownIfIdle() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client != nil {
+		return false
+	}
+	s.stopping = true
+	return true
+}
+
+// handleSignals forwards termination to the program so it can back up and
+// exit cleanly; the server then exits via the normal "program exited" path.
+// Marking the server as stopping first makes that exit final even with
+// -restart.
+//
+// SIGINT and SIGTERM always shut down. SIGUSR1 shuts down only while no
+// client is connected; with one connected it is logged and ignored, so the
+// server stays up and the client stays connected. Once shutdown has begun,
+// SIGINT or SIGTERM kills a program that has not exited, as does the
+// program still running after killAfter. SIGUSR1 never escalates.
+func (s *server) handleSignals(sigs <-chan os.Signal, killAfter time.Duration) {
+	var noProgramCode int
+	for {
+		sig := <-sigs
+		if sig != syscall.SIGUSR1 {
+			log.Printf("received %v, stopping program", sig)
+			s.beginShutdown()
+			noProgramCode = 130
+			break
+		}
+		if s.beginShutdownIfIdle() {
+			log.Printf("received %v with no client connected, shutting down", sig)
+			noProgramCode = 0
+			break
+		}
+		log.Printf("received %v while a client is connected, staying up", sig)
+	}
+
+	if !s.signalProgram(syscall.SIGTERM) {
+		s.done <- noProgramCode
+		return
+	}
+	deadline := time.After(killAfter)
+	for {
+		select {
+		case <-deadline:
+			log.Printf("program did not exit, killing")
+			s.signalProgram(syscall.SIGKILL)
+			return
+		case sig := <-sigs:
+			if sig == syscall.SIGUSR1 {
+				log.Printf("received %v, already shutting down", sig)
+				continue
+			}
+			log.Printf("received %v, killing program", sig)
+			s.signalProgram(syscall.SIGKILL)
+			return
+		}
+	}
 }
 
 // willRestart reports whether a program exit should be followed by waiting
